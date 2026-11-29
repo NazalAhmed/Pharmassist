@@ -9,3 +9,5 @@ python manage.py collectstatic --no-input
 python manage.py migrate
 
 python manage.py createsuperuser --noinput
+
+python manage.py import_medicines medicine_substitutes.xlsx WORKSHEET.xlsx || true

@@ -1,623 +1,614 @@
+"""
+Prescription processing
+
+    image -> text (Tesseract) -> closest medicine name in the database
+          -> keep the match only if the similarity is high enough
+
+Rules
+-----
+* A line is only matched to a medicine if its similarity score is at least
+  MIN_MATCH_SCORE (default 70, out of 100). Hospital names, addresses, phone
+  numbers etc. score far below that and are simply ignored.
+* A line that clearly *is* a medicine row (it has a dose pattern like 1-0-1)
+  but matches nothing is still saved, with no medicine chosen, so the
+  pharmacist can see it.
+* Works with any file storage (local disk or Cloudinary).
+* On a real failure the reason is stored in `extracted_text`.
+"""
+
+import io
+import logging
+import os
 import re
 
-import cv2
-import numpy as np
 import pytesseract
-from pytesseract import Output
-from PIL import Image
-from rapidfuzz import process, fuzz
+from django.conf import settings
+from PIL import Image, ImageOps
+from rapidfuzz import fuzz
 
-from .models import Medicine, Prescription, PrescriptionMedicine, Patient
+from .models import Medicine, PrescriptionMedicine
 
-import secrets
-from django.utils import timezone
-from datetime import timedelta
+logger = logging.getLogger(__name__)
+
+# Optional (Windows, if Tesseract is not on PATH), in settings.py:
+#   TESSERACT_CMD = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+_tesseract_cmd = getattr(settings, "TESSERACT_CMD", "") or os.environ.get("TESSERACT_CMD", "")
+if _tesseract_cmd:
+    pytesseract.pytesseract.tesseract_cmd = _tesseract_cmd
+
+# Below this similarity (0-100) the medicine is NOT chosen.
+# Raise it to be stricter, lower it to be more forgiving.
+MIN_MATCH_SCORE = getattr(settings, "MEDICINE_MATCH_MIN_SCORE", 70)
+
+# Two lines are merged into one medicine only if both match it this well.
+MERGE_SCORE = 85
+
 
 # ============================================================
-# 0. Image preprocessing (deskew, denoise, upscale)
+# 1. Image -> text
 # ============================================================
 
-def deskew_image(image_path):
+def _load_image(field_file):
+    """Read the upload through Django's storage API and return an RGB image."""
+
+    field_file.open("rb")
+    try:
+        data = field_file.read()
+    finally:
+        field_file.close()
+
+    image = Image.open(io.BytesIO(data))
+    image = ImageOps.exif_transpose(image)  # phone photos are often rotated via EXIF
+
+    if image.mode in ("RGBA", "LA", "P"):
+        rgba = image.convert("RGBA")
+        background = Image.new("RGB", rgba.size, (255, 255, 255))
+        background.paste(rgba, mask=rgba.split()[-1])
+        return background
+
+    return image.convert("RGB")
+
+
+def _otsu_threshold(gray):
+    hist = gray.histogram()
+    total = sum(hist)
+    sum_all = sum(i * h for i, h in enumerate(hist))
+    sum_b, w_b, best, threshold = 0, 0, 0, 127
+
+    for i in range(256):
+        w_b += hist[i]
+        if w_b == 0:
+            continue
+        w_f = total - w_b
+        if w_f == 0:
+            break
+        sum_b += i * hist[i]
+        between = w_b * w_f * (sum_b / w_b - (sum_all - sum_b) / w_f) ** 2
+        if between > best:
+            best, threshold = between, i
+
+    return threshold
+
+
+def _ocr_variants(image):
+    """(image, tesseract mode) attempts, cleanest first."""
+
+    resample = getattr(Image, "Resampling", Image).LANCZOS
+
+    w, h = image.size
+    scale = min(2400 / max(w, h), 3.0)   # text a good size for Tesseract
+
+    if abs(scale - 1.0) > 0.05:
+        image = image.resize((max(1, int(w * scale)), max(1, int(h * scale))), resample)
+
+    gray = ImageOps.autocontrast(ImageOps.grayscale(image), cutoff=1)
+
+    yield gray, 6   # one uniform block of text: best for lists and tables
+    yield gray, 3   # automatic layout
+
+    threshold = _otsu_threshold(gray)
+    yield gray.point(lambda p: 255 if p > threshold else 0), 6
+
+
+def _word_count(text):
+    return len(re.findall(r"[A-Za-z]{3,}", text))
+
+
+def extract_text(field_file):
     """
-    Correct rotation so text lines are roughly horizontal.
-    Returns a cv2 (numpy) image, not a PIL image.
-    """
-
-    image = cv2.imread(image_path)
-
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    gray = cv2.bitwise_not(gray)
-
-    thresh = cv2.threshold(
-        gray, 0, 255,
-        cv2.THRESH_BINARY | cv2.THRESH_OTSU
-    )[1]
-
-    coords = np.column_stack(np.where(thresh > 0))
-
-    if coords.shape[0] == 0:
-        return image  # nothing to deskew against - bail out safely
-
-    angle = cv2.minAreaRect(coords)[-1]
-
-    if angle < -45:
-        angle = -(90 + angle)
-    else:
-        angle = -angle
-
-    # Don't attempt huge "corrections" - usually means detection was noise
-    if abs(angle) > 15:
-        return image
-
-    (h, w) = image.shape[:2]
-    center = (w // 2, h // 2)
-
-    matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
-
-    rotated = cv2.warpAffine(
-        image, matrix, (w, h),
-        flags=cv2.INTER_CUBIC,
-        borderMode=cv2.BORDER_REPLICATE
-    )
-
-    return rotated
-
-
-def preprocess_for_ocr(image_path):
-    """
-    Deskew -> grayscale -> upscale -> denoise -> adaptive threshold.
-    Returns a numpy array (single-channel) ready for pytesseract.
-    """
-
-    deskewed = deskew_image(image_path)
-
-    gray = cv2.cvtColor(deskewed, cv2.COLOR_BGR2GRAY)
-
-    # Upscale - small print reads much better to Tesseract at 2x
-    gray = cv2.resize(
-        gray, None,
-        fx=2, fy=2,
-        interpolation=cv2.INTER_CUBIC
-    )
-
-    gray = cv2.fastNlMeansDenoising(gray, h=30)
-
-    thresh = cv2.adaptiveThreshold(
-        gray, 255,
-        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv2.THRESH_BINARY,
-        31, 11
-    )
-
-    return thresh
-
-
-_HEADER_KEYWORDS = re.compile(
-    r"\b(hospital|clinic|doctor|dr\.?|address|phone|email|date|age|name|"
-    r"diagnosis|op\s*number|booking|review|remarks|signature|mbbs|md|dm|"
-    r"prescription|rx)\b",
-    re.IGNORECASE
-)
-
-
-_DOSAGE_FORM_WORDS = {
-    "tab", "tabs", "tablet", "tablets", "cap", "caps", "capsule", "capsules",
-    "syrup", "susp", "suspension", "inj", "injection", "drop", "drops",
-    "cream", "lotion", "gel", "spray", "rotacaps", "rotacap", "sachet",
-    "oint", "ointment", "mg", "mcg", "ml", "gm", "iu",
-}
-
-
-def clean_medicine_name(name):
-
-    name = name.strip()
-
-    name = re.sub(r"^[^A-Za-z0-9]+", "", name)
-
-    # Remove frequency-looking tokens (e.g. "0-0-1")
-    name = re.sub(r"\b[0-9/]+(?:\s*-\s*[0-9/]+){1,2}\b", "", name)
-
-    name = re.sub(r"[*_~]+", " ", name)
-
-    name = re.sub(r"\s+[A-Z]?\d{2,5}$", "", name)
-
-    # Drop generic dosage-form/unit words, but keep numbers/strengths
-    # (e.g. "50/500") and SR/OD/XR/DSR, which are real brand distinctions
-    words = name.split()
-    words = [w for w in words if w.lower().strip(".,") not in _DOSAGE_FORM_WORDS]
-    name = " ".join(words)
-
-    name = re.sub(r"\s+", " ", name)
-
-    return name.strip()
-
-def extract_medicine_lines_loose(text):
-    """
-    Fallback used when the strict numbered-list parser finds nothing -
-    common on noisy/skewed OCR. Treats any line that doesn't look like
-    header/footer text as a possible medicine line, so we always
-    surface *something* for the pharmacist to review rather than
-    an empty result.
+    OCR the prescription. Stops at the first attempt that reads enough words
+    (OCR is the slow part); otherwise keeps the attempt with the most words.
     """
 
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    image = _load_image(field_file)
 
-    candidates = []
+    best_text, best_count, last_error = "", -1, None
 
-    for line in lines:
-
-        cleaned = re.sub(r"^[^A-Za-z0-9]+", "", line).strip()
-
-        if len(cleaned) < 3:
+    for variant, psm in _ocr_variants(image):
+        try:
+            text = pytesseract.image_to_string(
+                variant, lang="eng", config=f"--oem 3 --psm {psm}"
+            )
+        except pytesseract.pytesseract.TesseractNotFoundError:
+            raise RuntimeError(
+                "Tesseract is not installed or not on PATH. "
+                "Install it, or set TESSERACT_CMD in settings.py."
+            )
+        except Exception as e:
+            last_error = e
+            logger.warning("OCR attempt (psm %s) failed: %s", psm, e)
             continue
 
-        if _HEADER_KEYWORDS.search(cleaned):
-            continue
+        count = _word_count(text)
 
-        letters = sum(c.isalpha() for c in cleaned)
+        if count > best_count:
+            best_text, best_count = text, count
 
-        if letters < 3:
-            continue
+        if count >= 12:
+            break
 
-        candidates.append({
-            "number": None,
-            "medicine_name": cleaned,
-            "generic_name": "",
-            "frequency": "",
-            "duration": "",
-            "raw_text": line,
-        })
+    if best_count < 0:
+        raise RuntimeError(f"OCR failed on every attempt: {last_error}")
 
-    return candidates
+    return best_text.replace("\x00", "")
 
 
 # ============================================================
-# 1. OCR
-# ============================================================
-
-def extract_text_from_image(image_path):
-    """
-    Convert prescription image into raw text using Tesseract,
-    after deskewing/denoising/upscaling.
-    """
-
-    processed = preprocess_for_ocr(image_path)
-    pil_image = Image.fromarray(processed)
-
-    text = pytesseract.image_to_string(
-        pil_image,
-        lang="eng",
-        config="--oem 3 --psm 6"
-    )
-
-    return text
-
-# ============================================================
-# 2b. Header field extraction
+# 2. Header fields (doctor, hospital, patient...) - best effort
 # ============================================================
 
 def extract_header_fields(text):
-    """
-    Best-effort extraction of the prescription's header info.
-    Every field defaults to "" if not found - OCR noise on this
-    kind of letterhead means some fields will come back empty or
-    slightly garbled; that's expected with Tesseract on this layout.
-    """
 
     fields = {
-        "doctor_name": "",
-        "hospital_name": "",
-        "op_number": "",
-        "prescription_date": "",
-        "patient_name": "",
-        "age": "",
-        "address": "",
-        "diagnosis": "",
+        "doctor_name": "", "hospital_name": "", "op_number": "",
+        "prescription_date": "", "patient_name": "", "age": "",
+        "address": "", "diagnosis": "",
     }
 
     lines = [line.strip() for line in text.splitlines() if line.strip()]
 
-    # Hospital name: first line near the top mentioning "HOSPITAL"
-    for line in lines[:8]:
-        if "hospital" in line.lower():
-            fields["hospital_name"] = line
-            break
-
-    # Doctor: a line starting with "Dr" - grab the whole line since
-    # qualifications (MD, DM, MBBS...) usually follow on the same line
     for line in lines[:10]:
-        if re.match(r"^Dr\.?\s", line, re.IGNORECASE):
+        if "hospit" in line.lower() and not fields["hospital_name"]:
+            fields["hospital_name"] = line
+        if re.match(r"^Dr\.?\s", line, re.IGNORECASE) and not fields["doctor_name"]:
             fields["doctor_name"] = line
-            break
 
-    def find_field(label_pattern):
-        match = re.search(
-            label_pattern + r"\s*:?\s*(.+)",
-            text,
-            re.IGNORECASE
-        )
+    def find(pattern):
+        match = re.search(pattern + r"\s*[:\-]?\s*(.+)", text, re.IGNORECASE)
         return match.group(1).strip() if match else ""
 
-    fields["op_number"] = find_field(r"OP\s*Number")
-    fields["prescription_date"] = find_field(r"(?<!OP )\bDate\b")
-    fields["patient_name"] = find_field(r"\bName\b")
-    fields["age"] = find_field(r"\bAge\b")
-    fields["address"] = find_field(r"\bAddress\b")
-    fields["diagnosis"] = find_field(r"DIAGNOSIS")
+    fields["op_number"] = find(r"OP\s*Number")
+    fields["prescription_date"] = find(r"(?<!OP )\bDate\b")
+    fields["patient_name"] = find(r"(?<!Brand )\bName\b")
+    fields["age"] = find(r"\bAge\b")
+    fields["address"] = find(r"\bAddress\b")
+    fields["diagnosis"] = find(r"DIAGNOSIS")
 
-    # Each of these can accidentally swallow the next label on the
-    # same OCR line (e.g. "Name: X Age: 65") - cut it off there.
-    stop_words = r"\b(?:Age|Gender|Sex|Date|DOB|Address|Name|Phone|Email|Diagnosis)\b"
+    stop = r"\b(?:Age|Gender|Sex|Date|DOB|Address|Name|Phone|Email|Diagnosis)\b"
 
-    for key in ["op_number", "prescription_date", "patient_name", "age", "address", "diagnosis"]:
-        value = fields[key]
-        value = re.split(stop_words, value, flags=re.IGNORECASE)[0]
-        fields[key] = value.strip(" :\n-")
+    for key in ("op_number", "prescription_date", "patient_name", "age", "address", "diagnosis"):
+        fields[key] = re.split(stop, fields[key], flags=re.IGNORECASE)[0].strip(" :\n-")
 
     return fields
 
+
 # ============================================================
-# 2c. Table-aware medicine extraction (position-based)
+# 3. Matching text to the Medicine table
 # ============================================================
 
-def extract_table_medicines(image_path):
+_FORM_WORDS = {
+    "tab", "tabs", "tablet", "tablets", "cap", "caps", "capsule", "capsules",
+    "syrup", "syp", "susp", "suspension", "inj", "injection", "drop", "drops",
+    "cream", "lotion", "gel", "spray", "rotacaps", "rotacap", "sachet",
+    "oint", "ointment", "mg", "mcg", "ml", "gm", "iu",
+}
+
+# "1-0-1" dosing. OCR often reads 0 as O and 1 as I or l.
+_FREQ_RE = re.compile(r"\b[0-9OoIl]\s*[-\u2013]\s*[0-9OoIl]\s*[-\u2013]\s*[0-9OoIl]\b")
+
+
+def _is_filler(word):
+    """TAB / CAP / MG ... and OCR-glued versions such as 'MGTAB' or 'MGTAD'."""
+
+    word = word.strip(".,-")
+
+    if word in _FORM_WORDS:
+        return True
+
+    if len(word) >= 4 and word.isalpha():
+        return any(fuzz.ratio(word, glued) >= 80 for glued in ("mgtab", "mgcap", "mgtablet"))
+
+    return False
+
+
+def clean_name(name):
     """
-    Uses word bounding boxes (not flat text) to reconstruct the
-    medicine table by column. Far more reliable than regex on
-    flattened OCR text for tabular layouts like Dosage/Day/Qty.
-
-    Returns None if the table header ("Dosage", "Day", "Qty")
-    can't be located, so the caller can fall back to line-based
-    extraction on plain text.
+    Normalise a medicine name for comparison (used for BOTH the OCR text and
+    the database names): lower case, no TAB/CAP/MG filler, "500 mg" -> "500".
+    Strengths and SR/OD/XR/DSR are kept - they identify the product.
     """
 
-    processed = preprocess_for_ocr(image_path)
-    pil_image = Image.fromarray(processed)
+    name = (name or "").lower()
+    name = re.sub(r"[*_~|\[\]{}<>()]+", " ", name)
+    name = name.replace("+", " + ")
+    name = re.sub(r"(\d)\s*(?:mg|mcg|ml|gm|iu)\b", r"\1", name)
+    name = re.sub(r"[^a-z0-9./+%\- ]", " ", name)
 
-    data = pytesseract.image_to_data(
-        pil_image,
-        lang="eng",
-        config="--oem 3 --psm 6",
-        output_type=Output.DICT
+    words = [w for w in name.split() if not _is_filler(w)]
+
+    return re.sub(r"\s+", " ", " ".join(words)).strip()
+
+
+def _compact(text):
+    return re.sub(r"[^a-z0-9]", "", text)
+
+
+def _numbers(text):
+    return set(re.findall(r"\d+(?:\.\d+)?", text))
+
+
+def _similarity(a, b):
+    """0-100. Compares word-by-word AND with spaces/punctuation removed, so
+    'LOSAR25MG' and 'Losar 25 mg' still agree."""
+
+    if not a or not b:
+        return 0.0
+
+    return max(
+        fuzz.token_sort_ratio(a, b),
+        fuzz.ratio(_compact(a), _compact(b)),
     )
 
-    words = []
 
-    for i in range(len(data["text"])):
+def _load_index():
+    """Every medicine (including substitutes), names pre-cleaned once."""
 
-        text = data["text"][i].strip()
+    index = []
 
-        if not text:
+    for medicine in Medicine.objects.all():
+        brand = clean_name(medicine.medicine_name)
+        if not brand:
             continue
-
-        words.append({
-            "text": text,
-            "left": data["left"][i],
-            "top": data["top"][i],
+        index.append({
+            "medicine": medicine,
+            "brand": brand,
+            "generic": clean_name(medicine.generic_name),
         })
 
-    if not words:
-        return None
-
-    # --------------------------------------------------------
-    # Locate the header row to determine column boundaries
-    # --------------------------------------------------------
-
-    column_x = {}
-
-    for word in words:
-        key = word["text"].lower().strip(":")
-        if key in ("dosage", "day", "qty") and key not in column_x:
-            column_x[key] = word["left"]
-
-    if not all(k in column_x for k in ("dosage", "day", "qty")):
-        return None  # couldn't find the header - caller should fall back
-
-    dosage_x = column_x["dosage"]
-    day_x = column_x["day"]
-    qty_x = column_x["qty"]
-
-    # --------------------------------------------------------
-    # Group words into rows by vertical position
-    # --------------------------------------------------------
-
-    rows_by_bucket = {}
-
-    for word in words:
-        bucket = word["top"] // 15  # tolerate a few px of jitter per line
-        rows_by_bucket.setdefault(bucket, []).append(word)
-
-    table_rows = []
-
-    for bucket in sorted(rows_by_bucket.keys()):
-
-        line_words = sorted(rows_by_bucket[bucket], key=lambda w: w["left"])
-
-        line_text_lower = " ".join(w["text"].lower() for w in line_words)
-
-        if "dosage" in line_text_lower and "qty" in line_text_lower:
-            continue  # skip the header row itself
-
-        brand_words, dosage_words, day_words, qty_words = [], [], [], []
-
-        for word in line_words:
-            x = word["left"]
-
-            if x < dosage_x - 10:
-                brand_words.append(word["text"])
-            elif x < day_x - 10:
-                dosage_words.append(word["text"])
-            elif x < qty_x - 10:
-                day_words.append(word["text"])
-            else:
-                qty_words.append(word["text"])
-
-        brand_text = " ".join(brand_words).strip()
-
-        if not brand_text:
-            continue
-
-        table_rows.append({
-            "raw_left_text": brand_text,
-            "dosage": " ".join(dosage_words).strip(),
-            "day": " ".join(day_words).strip(),
-            "qty": " ".join(qty_words).strip(),
-        })
-
-    return table_rows if table_rows else None
+    return index
 
 
-def group_table_rows_into_medicines(rows):
-    """
-    Merges a numbered brand-name row with its following
-    generic-name-in-parens row into one medicine entry.
-    """
+def _score(query, hint, entry):
+    """Similarity of an OCR name (and optional composition hint) to one medicine."""
 
-    medicines = []
-    current = None
+    brand_score = _similarity(query, entry["brand"])
 
-    for row in rows:
+    # Same brand text but a different strength is a different product.
+    q_nums, b_nums = _numbers(query), _numbers(entry["brand"])
+    if q_nums and b_nums and not (q_nums & b_nums):
+        brand_score *= 0.85
 
-        left_text = row["raw_left_text"]
-        has_details = bool(row["dosage"] or row["day"] or row["qty"])
+    score = brand_score
 
-        match = re.match(r"^(\d{1,2})[\.\)]?\s*(.+)$", left_text)
+    if entry["generic"]:
+        # The line may be a generic name, or the composition printed under
+        # the brand can confirm / rescue a brand that was misread.
+        score = max(score, 0.9 * _similarity(query, entry["generic"]))
+        if hint:
+            score = max(score, 0.9 * _similarity(hint, entry["generic"]))
 
-        if match and has_details:
+    return score
 
-            if current:
-                medicines.append(current)
 
-            current = {
-                "medicine_name": match.group(2).strip(),
-                "generic_name": "",
-                "frequency": row["dosage"],
-                "duration": row["day"],
-                "quantity": row["qty"],
-            }
+def _best_match(query, hint, index):
+    """(medicine, score) for the closest medicine. Prefers in-stock on ties."""
 
-        elif current and left_text.startswith("("):
-            current["generic_name"] = left_text.strip("() ")
+    best, best_score = None, 0.0
 
-        elif current and not has_details:
-            current["generic_name"] = (current["generic_name"] + " " + left_text).strip()
+    for entry in index:
+        score = _score(query, hint, entry)
+        medicine = entry["medicine"]
 
-    if current:
-        medicines.append(current)
+        better = score > best_score + 1e-9
+        tie = abs(score - best_score) <= 1e-9 and best is not None \
+            and medicine.available and not best.available
 
-    if not medicines:
-        medicines = extract_medicine_lines_loose(text)
+        if better or tie:
+            best, best_score = medicine, score
 
-    return medicines
+    return best, round(best_score, 1)
 
 
 def match_medicine(ocr_name, ocr_generic_name=""):
     """
-    Match OCR medicine name against the Medicine database.
-    Always returns the closest match found, even at low confidence -
-    never rejects outright. confidence_score tells the pharmacist
-    how much to trust it; the decision to use it is theirs.
+    Closest database medicine for one OCR name.
+    Returns (medicine, score). If the score is below MIN_MATCH_SCORE the
+    medicine is NOT chosen: (None, score).
     """
 
-    ocr_name_clean = clean_medicine_name(ocr_name)
+    index = _load_index()
 
-    medicines = list(Medicine.objects.all())
+    if not index:
+        return None, 0.0
 
-    if not medicines:
-        return None, 0
-
-    # --- Exact brand match ---
-    for medicine in medicines:
-        if medicine.medicine_name.lower() == ocr_name_clean.lower():
-            return medicine, 100
-
-    # --- Fuzzy brand match ---
-    brand_names = [m.medicine_name for m in medicines]
-
-    brand_result = process.extractOne(
-        ocr_name_clean, brand_names, scorer=fuzz.token_sort_ratio
+    medicine, score = _best_match(
+        clean_name(ocr_name), clean_name(ocr_generic_name), index
     )
 
-    best_medicine, best_score = None, 0
+    if score < MIN_MATCH_SCORE:
+        return None, score
 
-    if brand_result:
-        _, score, idx = brand_result
-        best_medicine, best_score = medicines[idx], score
+    return medicine, score
 
-    # --- Fuzzy generic-name fallback, tried if brand match is weak ---
-    if ocr_generic_name and best_score < 80:
 
-        generic_clean = clean_medicine_name(ocr_generic_name)
+def _parse_line(line):
+    """Split one OCR line into the name part and its dose / days / quantity."""
 
-        candidates = [
-            (i, m.generic_name) for i, m in enumerate(medicines) if m.generic_name
-        ]
+    # leading "1.", "2)", "- ", "1 " numbering (but not "2.5 mg")
+    line = re.sub(
+        r"^\s*(?:[\-\*\u2022\u00b7]+\s*|\d{1,2}\s*[\.\)\:](?!\d)\s*|\d{1,2}\s*[_|~]+\s*|\d{1,2}\s+(?=[A-Za-z]))",
+        "", line,
+    )
 
-        if candidates:
-            names_only = [c[1] for c in candidates]
+    frequency = duration = quantity = ""
+    match = _FREQ_RE.search(line)
 
-            generic_result = process.extractOne(
-                generic_clean, names_only, scorer=fuzz.token_sort_ratio
-            )
+    if match:
+        frequency = match.group(0).replace(" ", "")
+        frequency = frequency.replace("O", "0").replace("o", "0")
+        frequency = frequency.replace("I", "1").replace("l", "1")
 
-            if generic_result:
-                _, gen_score, gen_idx = generic_result
+        name_part, tail = line[:match.start()], line[match.end():]
 
-                if gen_score > best_score:
-                    real_idx = candidates[gen_idx][0]
-                    best_medicine, best_score = medicines[real_idx], gen_score
+        days = re.search(r"\d+\s*(?:days?|weeks?|months?)\b", tail, re.IGNORECASE)
+        numbers = re.findall(r"\d+", tail)
 
-    # No threshold cutoff - the closest guess is returned regardless of
-    # score. A low score is a signal for the pharmacist, not a reason
-    # to drop the line entirely.
-    return best_medicine, best_score
+        if days:
+            duration = days.group(0)
+        elif len(numbers) >= 2:
+            duration, quantity = numbers[0], numbers[1]
+        elif len(numbers) == 1:
+            duration = numbers[0]
+    else:
+        name_part = line
+        days = re.search(r"\b\d+\s*(?:days?|weeks?|months?)\b", line, re.IGNORECASE)
+        if days:
+            duration = days.group(0)
+            name_part = line[:days.start()] + " " + line[days.end():]
 
-# ============================================================
-# 6. Complete prescription processing
-# ============================================================
+    name_part = re.sub(r"[*_~|]+", " ", name_part)
+    name_part = re.sub(r"\s+", " ", name_part).strip(" -:;,.")
 
-def process_prescription_text(text, image_path=None):
+    return {
+        "name": name_part, "frequency": frequency,
+        "duration": duration, "quantity": quantity,
+        "is_medicine_row": bool(frequency),
+    }
 
-    medicine_blocks = None
 
-    if image_path:
-        try:
-            table_rows = extract_table_medicines(image_path)
-            if table_rows:
-                medicine_blocks = group_table_rows_into_medicines(table_rows)
-        except Exception as e:
-            print(f"Table extraction failed, falling back to text parsing: {e}")
-            medicine_blocks = None
+def match_prescription_text(text):
+    """
+    OCR text -> list of medicines:
+    [{extracted_name, generic_name, frequency, duration, quantity,
+      confidence_score, medicine (or None)}]
+    """
 
-    if not medicine_blocks:
-        medicine_blocks = extract_medicine_blocks(text)
+    index = _load_index()
 
+    if not index:
+        return []
+
+    # ---- 1. lines -> candidates ----
+    candidates = []
+
+    for raw in text.splitlines():
+
+        line = raw.strip()
+
+        if not line:
+            continue
+
+        # "(ASPIRIN 75 MG + ...)" printed under a brand = its composition
+        if re.match(r"^[^A-Za-z0-9(]*\(", line) and candidates:
+            candidates[-1]["hint"] = clean_name(line)
+            continue
+
+        parsed = _parse_line(line)
+        query = clean_name(parsed["name"])
+
+        letters = len(re.findall(r"[a-z]", query))
+        symbols = len(re.sub(r"\s", "", query))
+
+        # skip phone numbers, dates, page furniture: too few letters
+        if letters < 3 or letters < 0.5 * symbols:
+            continue
+
+        parsed.update(query=query, hint="")
+        candidates.append(parsed)
+
+    # ---- 2. closest medicine for each candidate ----
     results = []
 
-    for item in medicine_blocks:
+    for c in candidates:
 
-        medicine, confidence = match_medicine(
-            item["medicine_name"],
-            item.get("generic_name", "")
-        )
+        medicine, score = _best_match(c["query"], c["hint"], index)
 
-        if confidence >= 85:
-            match_quality = "high"
-        elif confidence >= 60:
-            match_quality = "medium"
+        if medicine is not None and score >= MIN_MATCH_SCORE:
+            chosen = medicine                      # good match: choose it
+        elif c["is_medicine_row"]:
+            chosen = None                          # a medicine row, no good match
         else:
-            match_quality = "low"
+            continue                               # not a medicine: ignore it
 
         results.append({
-            "extracted_name": item["medicine_name"],
-            "generic_name": item.get("generic_name", ""),
-            "dosage": item.get("dosage", ""),
-            "frequency": item.get("frequency", ""),
-            "duration": item.get("duration", ""),
-            "quantity": item.get("quantity", ""),
-            "confidence_score": confidence,
-            "match_quality": match_quality,
-            "matched_medicine": medicine.medicine_name if medicine else None,
-            "available": medicine.available if medicine else None,
-            "alternatives": get_alternatives(medicine) if medicine and not medicine.available else [],
+            "extracted_name": c["name"],
+            "generic_name": c["hint"],
+            "frequency": c["frequency"],
+            "duration": c["duration"],
+            "quantity": c["quantity"],
+            "confidence_score": score,
+            "medicine": chosen,
         })
 
-    return results
+    # ---- 3. merge duplicate strong matches (e.g. brand line + composition) ----
+    merged, seen = [], {}
+
+    for item in results:
+
+        medicine = item["medicine"]
+
+        if medicine is None or item["confidence_score"] < MERGE_SCORE:
+            merged.append(item)
+            continue
+
+        position = seen.get(medicine.pk)
+
+        if position is None:
+            seen[medicine.pk] = len(merged)
+            merged.append(item)
+        elif item["confidence_score"] > merged[position]["confidence_score"]:
+            merged[position] = item
+
+    return merged
+
+
+def get_alternatives(medicine):
+    """Substitutes listed for a medicine, each with its availability."""
+
+    if not medicine:
+        return []
+
+    return [
+        {
+            "id": link.alternative_medicine_id,
+            "medicine_name": link.alternative_medicine.medicine_name,
+            "available": link.alternative_medicine.available,
+            "reason": link.reason,
+        }
+        for link in medicine.alternatives.select_related("alternative_medicine")
+    ]
+
 
 # ============================================================
-# 7. Full prescription processing (OCR -> match -> save)
+# 4. Saving results
 # ============================================================
+
+def _fit(model_or_obj, field_name, value):
+    """Trim a string to the field's max_length; None if the field doesn't exist."""
+
+    try:
+        field = model_or_obj._meta.get_field(field_name)
+    except Exception:
+        return None
+
+    value = "" if value is None else str(value).strip()
+    max_len = getattr(field, "max_length", None)
+
+    return value[:max_len] if max_len else value
+
+
+def _assign(obj, **values):
+    for name, value in values.items():
+        fitted = _fit(obj, name, value)
+        if fitted is not None:
+            setattr(obj, name, fitted)
+
+
+def _create_prescription_medicine(prescription, item):
+
+    values = {
+        "prescription": prescription,
+        "medicine": item["medicine"],
+        "extracted_name": item["extracted_name"],
+        "generic_name": item["generic_name"],
+        "frequency": item["frequency"],
+        "duration": item["duration"],
+        "quantity": item["quantity"],
+        "confidence_score": item["confidence_score"],
+        "pharmacist_verified": False,
+    }
+
+    existing = {f.name for f in PrescriptionMedicine._meta.get_fields()}
+    kwargs = {}
+
+    for key, value in values.items():
+        if key not in existing:
+            continue  # model has no such column: skip it rather than crash
+        if isinstance(value, str):
+            value = _fit(PrescriptionMedicine, key, value)
+        kwargs[key] = value
+
+    PrescriptionMedicine.objects.create(**kwargs)
+
+
+def _process(prescription):
+
+    text = extract_text(prescription.prescription_file)
+
+    if not text.strip():
+        raise ValueError("No readable text was found in the image.")
+
+    prescription.extracted_text = text
+
+    try:
+        header = extract_header_fields(text)
+    except Exception:
+        logger.exception("Header extraction failed for prescription %s", prescription.pk)
+        header = {}
+
+    _assign(
+        prescription,
+        doctor_name=header.get("doctor_name"),
+        hospital_name=header.get("hospital_name"),
+        op_number=header.get("op_number"),
+        prescription_date=header.get("prescription_date"),
+        diagnosis=header.get("diagnosis"),
+    )
+
+    patient = prescription.patient
+
+    if patient:
+        if header.get("patient_name") and not patient.name:
+            _assign(patient, name=header["patient_name"])
+        if header.get("age"):
+            _assign(patient, age=header["age"])
+        if header.get("address"):
+            _assign(patient, address=header["address"])
+        patient.save()
+
+    try:
+        items = match_prescription_text(text)
+    except Exception:
+        logger.exception("Medicine matching failed for prescription %s", prescription.pk)
+        items = []
+
+    prescription.medicines.all().delete()
+
+    for item in items:
+        try:
+            _create_prescription_medicine(prescription, item)
+        except Exception:
+            logger.exception("Could not save medicine line %r", item.get("extracted_name"))
+
+    prescription.status = "completed"
+    prescription.save()
+
 
 def process_prescription_full(prescription):
+    """
+    Entry point for the API view and the management command. Never raises.
+    On failure: status "failed", reason written to prescription.extracted_text.
+    """
 
     prescription.status = "processing"
     prescription.save()
 
     try:
-        image_path = prescription.prescription_file.path
+        _process(prescription)
     except Exception as e:
+        logger.exception("Prescription %s failed", prescription.pk)
         prescription.status = "failed"
+        prescription.extracted_text = f"[processing error] {type(e).__name__}: {e}"
         prescription.save()
-        print(f"Prescription {prescription.id}: couldn't access file - {e}")
-        return prescription
-
-    # OCR is the one truly essential step - without text, there's
-    # nothing to work with.
-    try:
-        text = extract_text_from_image(image_path)
-    except Exception as e:
-        prescription.status = "failed"
-        prescription.save()
-        print(f"Prescription {prescription.id}: OCR failed - {e}")
-        return prescription
-
-    prescription.extracted_text = text
-
-    # Header fields - best-effort, never fatal
-    try:
-        header = extract_header_fields(text)
-    except Exception as e:
-        print(f"Prescription {prescription.id}: header extraction failed - {e}")
-        header = {k: "" for k in [
-            "doctor_name", "hospital_name", "op_number",
-            "prescription_date", "patient_name", "age", "address", "diagnosis"
-        ]}
-
-    prescription.doctor_name = header["doctor_name"]
-    prescription.hospital_name = header["hospital_name"]
-    prescription.op_number = header["op_number"]
-    prescription.prescription_date = header["prescription_date"]
-    prescription.diagnosis = header["diagnosis"]
-
-    if header["patient_name"] and not prescription.patient.name:
-        prescription.patient.name = header["patient_name"]
-    if header["age"]:
-        prescription.patient.age = header["age"]
-    if header["address"]:
-        prescription.patient.address = header["address"]
-
-    prescription.patient.save()
-
-    # Medicine extraction + matching - best-effort, never fatal.
-    # Table-based extraction failures already fall back inside
-    # process_prescription_text(); this is a second safety net.
-    try:
-        medicines = process_prescription_text(text, image_path=image_path)
-    except Exception as e:
-        print(f"Prescription {prescription.id}: extraction failed, retrying without image - {e}")
-        try:
-            medicines = process_prescription_text(text, image_path=None)
-        except Exception as e2:
-            print(f"Prescription {prescription.id}: fallback extraction also failed - {e2}")
-            medicines = []
-
-    prescription.medicines.all().delete()
-
-    for item in medicines:
-
-        matched_medicine = None
-
-        if item["matched_medicine"]:
-            try:
-                matched_medicine = Medicine.objects.get(medicine_name=item["matched_medicine"])
-            except Medicine.DoesNotExist:
-                matched_medicine = None
-
-        PrescriptionMedicine.objects.create(
-            prescription=prescription,
-            medicine=matched_medicine,
-            extracted_name=item["extracted_name"],
-            dosage=item["dosage"],
-            frequency=item["frequency"],
-            duration=item["duration"],
-            quantity=item["quantity"],
-            confidence_score=item["confidence_score"],
-            pharmacist_verified=False,
-        )
-
-    # Completed as long as OCR itself succeeded - even a short or
-    # low-confidence medicine list is a valid result, not a failure.
-    prescription.status = "completed"
-    prescription.save()
 
     return prescription
