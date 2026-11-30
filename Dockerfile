@@ -25,4 +25,4 @@ COPY . .
 RUN python manage.py collectstatic --no-input
 
 # Start Django after running migrations
-CMD ["sh", "-c", "python manage.py migrate; exec gunicorn Backend.wsgi:application --bind 0.0.0.0:${PORT:-10000}"]
+CMD ["sh", "-c", "python manage.py migrate && exec gunicorn Backend.wsgi:application --bind 0.0.0.0:${PORT:-10000} --timeout 180"]
