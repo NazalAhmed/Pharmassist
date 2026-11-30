@@ -14,11 +14,19 @@ from pathlib import Path
 import os
 import dj_database_url
 from dotenv import load_dotenv
+import pytesseract
 
 load_dotenv()
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+if os.name == "nt":  # Windows local development
+    pytesseract.pytesseract.tesseract_cmd = (
+        "D:/SW/sw/tesseract.exe"
+    )
+else:  # Linux (Render)
+    pytesseract.pytesseract.tesseract_cmd = "/usr/bin/tesseract"
 
 
 # Quick-start development settings - unsuitable for production
