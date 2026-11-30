@@ -7,22 +7,22 @@ ENV TESSERACT_CMD=/usr/bin/tesseract
 
 WORKDIR /app
 
-# Install Tesseract and system dependencies
+# Install system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr \
     libtesseract-dev \
     poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Python packages
+# Install Python dependencies
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy Django application
+# Copy project
 COPY . .
 
-# Run existing build script
-RUN chmod +x build.sh && ./build.sh
+# Collect static files
+RUN python manage.py collectstatic --no-input
 
-# Start Django application
-CMD ["sh", "-c", "gunicorn Backend.wsgi:application --bind 0.0.0.0:${PORT:-10000}"]
+# Start Django after running migrations
+CMD ["sh", "-c", "python manage.py migrate; exec gunicorn Backend.wsgi:application --bind 0.0.0.0:${PORT:-10000}"]
